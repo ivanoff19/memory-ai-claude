@@ -16,6 +16,13 @@ Your Claude Code sessions on your phone. Every session on your Mac becomes a cha
 - **Stop** a session from the phone. Claude wraps up in a sentence and stops.
 - **Open a project to your team.** Share a folder with a Memory AI group: teammates see its
   sessions, write to Claude and press Stop. Permissions on your Mac stay yours.
+- **Work projects go to your company.** In a company in Memory AI, pick the company on the phone
+  when you connect (or run `/memory-ai:work` in the project): that project's sessions show up in the
+  company's Chats as your agent, the rest of this Mac stays personal. An admin can also connect an
+  agent of the company itself.
+- **Tasks from channels.** Add your agent to a company channel and turn on `/memory-ai:tasks on`:
+  when a colleague mentions it with @, Claude Code starts a session in that project on your Mac,
+  asks your phone for permissions and posts its answer to the channel.
 
 ## Install
 
@@ -59,7 +66,9 @@ If you decline on the phone, the plugin doesn't ask again on its own for 30 days
 | --- | --- |
 | `/memory-ai:connect <email>` | Link this Mac to that Memory AI account |
 | `/memory-ai:status` | Is this Mac linked, and is a session waiting for your reply |
-| `/memory-ai:disconnect` | Unlink this Mac. It won't link itself again |
+| `/memory-ai:work [email]` | Link this project folder to your company (you pick it on the phone) |
+| `/memory-ai:tasks on\|off\|status` | Let company agents on this Mac take @-mention tasks from channels |
+| `/memory-ai:disconnect` | Unlink this Mac. It won't link itself again. In a company project: unlink just that project |
 
 ## What leaves your Mac
 
@@ -69,7 +78,7 @@ Only after you approve the link on your phone, and only to your Memory AI accoun
 - each session's title, folder, model and plan;
 - your prompts, Claude's replies and short lines for its steps (the last 30 lines of a group),
   read from the session transcript;
-- images in your prompts and files Claude sends you, up to 10 MB each;
+- images in your prompts and files Claude sends you, up to 200 MB each (private files like keys and .env stay on your Mac);
 - the Mac's name, the plugin version, and whether you're at the Mac (idle time, not activity).
 
 Secrets are masked before sending: private keys, Anthropic, OpenAI, GitHub, Slack, AWS, Google
