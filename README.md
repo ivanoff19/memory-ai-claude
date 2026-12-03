@@ -41,6 +41,11 @@ Your Claude Code sessions on your phone. Every session on your Mac becomes a cha
   own account. A yes works once, for that one request, and lapses after 30 minutes. Cancel, timeout or
   Ctrl-C exit non-zero. Neither Claude, nor Memo, nor teammates, nor the Mac's own token can answer
   the card. After the release, `memoryai.py approve --done <id> ok|fail` marks the card.
+- **Start a worker from the phone.** A dispatcher session prepares a brief in the listener's briefs folder
+  and calls `~/.memory-ai/bin/memoryai.py offer --brief <file>`. A **Start a worker?** card with a push
+  appears in its chat, with **Start** and **Not now**; the command exits at once and starts nothing.
+  **Start** in the app (only you, under your own account; once per card, for 24 hours) does exactly what
+  **Start** in the New session sheet does with that brief, on that Mac. `offer --cancel <id>` withdraws it.
 - **Open a project to your team.** Share a folder with a Memory AI group: teammates see its
   sessions, write to Claude and press Stop. Permissions on your Mac stay yours.
 - **Work projects go to your company.** In a company in Memory AI, pick the company on the phone

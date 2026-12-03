@@ -79,9 +79,13 @@ club.memoryai.launcher, ставит connect и первый SessionStart, сн�
 сессию, только когда сервер помечает сообщения Мемо и коллег (marked в ответе /cc/take и /cc/event): Мемо пишет в
 сессии тем же путём, что телефон.
 
+«Запустить исполнителя?» (0.8.0, 03.12.2026): `offer --brief <файл>` — диспетчер ставит в свой чат карточку брифа
+с пушем и сразу выходит. Запускает только нажатие хозяина «Запустить» в приложении: оно шлёт слушателю тот же
+файл запроса, что лист «Новая сессия». Подробно — у offer_cmd.
+
 Только стандартная библиотека и Python 3.9 (/usr/bin/python3 на macOS).
 Команды: connect start <почта> | connect work | connect wait | status | disconnect | tasks on|off|status|run |
-launcher on|off|status|run | hook <событие>.
+launcher on|off|status|run | approve … | offer … | hook <событие>.
 """
 import base64
 import copy
@@ -98,12 +102,13 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.7.0"
+VERSION = "0.8.6"
 BASE = os.environ.get("MEMORYAI_BASE", "https://memory.memoryai.club/api:0Zk38beL").rstrip("/")
 HOME = os.path.expanduser(os.environ.get("MEMORYAI_HOME", "~/.memory-ai"))
 CONF = os.path.join(HOME, "claude-code.json")
@@ -334,7 +339,31 @@ def _open(req, timeout):
     """urlopen, но прокси читается заново на каждый запрос. urllib.request.urlopen запоминает системный прокси
     macOS при первом вызове: VPN (Happ) переключили или выключили — долгий процесс (ожидатель до 11 ч, диспетчер
     «Багов») часами стучится в мёртвый 127.0.0.1:порт, Connection refused. 15.11.2026 «Баги» так молчали."""
-    return urllib.request.build_opener().open(req, timeout=timeout)
+    return urllib.request.build_opener(urllib.request.HTTPSHandler(context=_tls())).open(req, timeout=timeout)
+
+
+_TLS = []
+
+
+def _tls():
+    """Контекст TLS. У python3 из Homebrew бывает битая ссылка на сертификаты (openssl@3/cert.pem нет) — тогда
+    любой запрос «CERTIFICATE_VERIFY_FAILED», и offer писал «нет связи» (03.12.2026). Тогда — системный набор macOS."""
+    if not _TLS:
+        import ssl
+        ctx = ssl.create_default_context()
+        dp = ssl.get_default_verify_paths()
+        has = ctx.cert_store_stats().get("x509_ca") or (dp.cafile and os.path.exists(dp.cafile)) \
+            or (dp.capath and os.path.isdir(dp.capath) and any(not x.startswith(".") for x in os.listdir(dp.capath)))
+        if not has:
+            for f in ("/etc/ssl/cert.pem", "/opt/homebrew/etc/ca-certificates/cert.pem"):
+                if os.path.exists(f):
+                    try:
+                        ctx.load_verify_locations(cafile=f)
+                        break
+                    except (OSError, ssl.SSLError):
+                        pass
+        _TLS.append(ctx)
+    return _TLS[0]
 
 
 _ME_ACC = []
@@ -675,6 +704,13 @@ _T = {
                           "this Mac's keychain; it isn't shown or sent anywhere.\n"),
     "account_add_none": ("Токен не получен (claude setup-token вышел с кодом {rc}). Ничего не добавлено.",
                          "No token received (claude setup-token exited with {rc}). Nothing was added."),
+    "account_add_paste_hint": ("Токен с экрана не прочитался (claude setup-token, код {rc}). Если вход прошёл: в "
+                               "другом окне Терминала выполните claude setup-token, скопируйте токен sk-ant-… и "
+                               "вставьте его ниже (ввод не виден). Пусто и Enter — отмена.",
+                               "Couldn't read the token from the screen (claude setup-token, code {rc}). If sign-in "
+                               "worked: run claude setup-token in another Terminal window, copy the sk-ant-… token "
+                               "and paste it below (input is hidden). Empty + Enter cancels."),
+    "account_add_paste": ("Токен: ", "Token: "),
     "account_add_label": ("Почта или имя этого аккаунта: ", "Email or name for this account: "),
     "account_add_keychain": ("Не получилось сохранить токен в связке ключей. Ничего не добавлено.",
                              "Couldn't save the token to the keychain. Nothing was added."),
@@ -691,6 +727,10 @@ _T = {
                           "«Новая сессия» → «Аккаунт Claude».",
                           "{label} hit its usage limit ({text}). Start the task again with another account: "
                           "New session → Claude account."),
+    "account_limit_all": ("Аккаунт {label} упёрся в лимит ({text}), других аккаунтов на Маке нет. Чтобы запускать сейчас, "
+                          "добавьте на Маке аккаунт приложения Claude: в Терминале ~/.memory-ai/bin/memoryai.py account add.",
+                          "{label} hit its usage limit ({text}) and this Mac has no other account. To start now, add the "
+                          "Claude app's account on the Mac: in Terminal, ~/.memory-ai/bin/memoryai.py account add."),
     "account_auth_bad": ("Вход аккаунта {label} не работает ({text}). Удалите его и добавьте заново в Терминале Мака: "
                          "memoryai.py account remove {label}, затем account add.",
                          "{label}'s sign-in doesn't work ({text}). Remove and add it again in the Mac's Terminal: "
@@ -712,6 +752,23 @@ _T = {
     "approve_used": ("Это подтверждение уже использовано — нужен новый запрос.", "This approval was already used — ask again."),
     "approve_cancelled": ("Запрос снят на Маке — не выкладываю.", "Request withdrawn on the Mac — not releasing."),
     "approve_lost": ("Не дождался ответа сервера — не выкладываю.", "Lost the server — not releasing."),
+    "offer_usage": ("memoryai.py offer --brief <файл или id брифа> [--title <заголовок>]  ·  offer --cancel <id>  ·  "
+                    "offer --state <id>",
+                    "memoryai.py offer --brief <brief file or id> [--title <title>]  ·  offer --cancel <id>  ·  "
+                    "offer --state <id>"),
+    "offer_no_brief": ("Это не бриф: {path}. Нужен файл <имя>-brief.md (или с первой строкой {mark}) прямо в {dir}.",
+                       "Not a brief: {path}. It must be <name>-brief.md (or start with {mark}) right in {dir}."),
+    "offer_no_conn": ("Мак не подключён к Memory AI лично (/memory-ai:connect) — карточку не поставить.",
+                      "This Mac isn't personally connected to Memory AI (/memory-ai:connect) — no card."),
+    "offer_no_launcher": ("Слушатель новых сессий выключен на этом Маке — включите: memoryai.py launcher on.",
+                          "New sessions from the phone are off on this Mac — turn them on: memoryai.py launcher on."),
+    "offer_fail": ("Карточка «Запустить исполнителя» не создана: {why}.", "The «Start a worker» card wasn't created: {why}."),
+    "offer_sent": ("Карточка в Чатах: «Запустить исполнителя: {title}» (id {id}, срок 24 ч). Запустит только нажатие "
+                   "«Запустить» на телефоне; сам ничего не запускай.",
+                   "Card in Chats: «Start a worker: {title}» (id {id}, 24 h). Only a tap on «Start» on the phone starts "
+                   "it; don't start anything yourself."),
+    "offer_again": ("Эта карточка уже ждёт в Чатах (id {id}) — второй пуш не шлю.",
+                    "This card is already waiting in Chats (id {id}) — no second push."),
 }
 _lang_cache = []
 
@@ -1344,6 +1401,48 @@ def _first_line(v, cap=160):
 _RAW_ID = re.compile(r"^(local_)?[0-9a-f]{8}(-[0-9a-f]{1,12})*$")
 
 
+# Ссылка приложения Claude на другую сессию: «[Название](#local_<id>)».
+_LOCAL_LINK = re.compile(r"\]\(#(local_[0-9a-f][0-9a-f-]{7,40})\)")
+
+
+def _local_sids(lid):
+    """local_<id> сессии приложения Claude → её session_id хуков (= чат в «Чатах»): из
+    claude-code-sessions/<acct>/<org>/local_<id>.json. Сессия могла продолжиться под новым id —
+    оба, через «+»."""
+    out = []
+    try:
+        accts = os.listdir(DESKTOP_SESSIONS)
+    except OSError:
+        return out
+    for acct in accts:
+        try:
+            orgs = os.listdir(os.path.join(DESKTOP_SESSIONS, acct))
+        except OSError:
+            continue
+        for org in orgs:
+            j = read_json(os.path.join(DESKTOP_SESSIONS, acct, org, lid + ".json"))
+            if not isinstance(j, dict):
+                continue
+            for k in ("cliSessionId", "lastAssistantCliSessionId"):
+                sid = j.get(k)
+                if isinstance(sid, str) and re.fullmatch(r"[0-9A-Za-z-]{8,60}", sid) and sid not in out:
+                    out.append(sid)
+    return out
+
+
+def session_links(text):
+    """«[Название](#local_<id>)» → «[Название](#cc_<session_id>)»: сервер ставит на это место ссылку
+    на чат сессии (memoryai://cc/<чат>), и на телефоне по ней можно перейти. Сессии не нашли —
+    как было (приложение покажет просто название)."""
+    if "](#local_" not in text:
+        return text
+
+    def one(m):
+        sids = _local_sids(m.group(1))
+        return f"](#cc_{'+'.join(sids)})" if sids else m.group(0)
+    return _LOCAL_LINK.sub(one, text)
+
+
 def tool_line(name, ti):
     """Строка шага: «Инструмент<TAB>что делает»."""
     name = str(name or "")
@@ -1801,7 +1900,7 @@ class Parser:
                     out.append({"id": bid, "role": "assistant", "kind": "note", "note": "error",
                                 "text": clip(text, 300), "ts": d.get("timestamp")})
                 else:
-                    out.append({"id": bid, "role": "assistant", "kind": "text", "text": clip(text),
+                    out.append({"id": bid, "role": "assistant", "kind": "text", "text": clip(session_links(text)),
                                 "ts": d.get("timestamp")})
             elif b.get("type") == "thinking" and d.get("thinkingDisplay") == "updates":
                 text = str(b.get("thinking") or "").strip()      # пояснение по ходу, см. IMG_RESULT
@@ -3145,6 +3244,12 @@ def _auth_status(token=None):
     return j if isinstance(j, dict) else {}
 
 
+def _login_sig(st):
+    """Чей сейчас основной вход: почта, организация и срок входа (новый вход — новый срок). Без токенов."""
+    raw = "|".join(str(st.get(k) or "") for k in ("email", "orgId", "loginExpiresAt"))
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
 def _plan_name(st):
     t = str(st.get("planTier") or st.get("subscriptionType") or "").lower()
     return _PLANS.get(t) or t.replace("_", " ").title()[:20]
@@ -3222,9 +3327,15 @@ def _accounts(refresh=False):
     main = a.get("main") if isinstance(a.get("main"), dict) else {}
     if refresh or time.time() - float(main.get("at") or 0) > ACCOUNT_SCAN:
         st = _auth_status()
+        old = main
         main = {"at": time.time()}
         if st.get("loggedIn"):
-            main.update(label=str(st.get("email") or st.get("orgName") or "Claude")[:80], plan=_plan_name(st))
+            main.update(label=str(st.get("email") or st.get("orgName") or "Claude")[:80], plan=_plan_name(st),
+                        sig=_login_sig(st))
+        # 03.12.2026, Ник: «Нет лимита на этом аккаунте!!!! Не могу создать сессию!!!» — лимит, запомненный до
+        # нового входа (другая организация, перелогин), к нынешнему входу не относится.
+        if old.get("sig") != main.get("sig") and isinstance(a.get("limits"), dict):
+            a["limits"].pop(MAIN_ACCOUNT, None)
         a["main"] = main
         write_json(ACCOUNTS, a)
     out = []
@@ -3238,9 +3349,13 @@ def _accounts(refresh=False):
     now = time.time()
     for x in out:
         lim = limits.get(x["id"]) if isinstance(limits.get(x["id"]), dict) else {}
-        until = int(lim.get("until") or 0) or (int(lim.get("at") or 0) + 12 * 3600 if lim.get("at") else 0)
+        # «до» — только точное время из текста Claude: по нему телефон не даёт запустить до сброса. Без времени —
+        # текст 12 часов, как предупреждение (запуск открыт, первый ответ сессии скажет, если лимит ещё есть).
+        until = int(lim.get("until") or 0)
         if until > now:
             x.update(until=until, limit=str(lim.get("text") or "")[:60])
+        elif not until and int(lim.get("at") or 0) + 12 * 3600 > now:
+            x.update(limit=str(lim.get("text") or "")[:60])
     return out
 
 
@@ -3272,6 +3387,13 @@ def _pty_capture(argv, env):
     import tty
     pid, fd = pty.fork()
     if pid == 0:
+        # Окно псевдотерминала — широкое: у нового pty размер 0×0, Claude рисует в 80 колонок и переносит токен
+        # (~108 знаков) на вторую строку — из вывода он не читался целиком (03.12.2026, №38: вход прошёл, аккаунта нет).
+        try:
+            import struct
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 1000, 0, 0))
+        except (OSError, ImportError):
+            pass
         try:
             os.execvpe(argv[0], argv, env)
         finally:
@@ -3314,6 +3436,51 @@ def _pty_capture(argv, env):
         b"".join(seen).decode("utf-8", "replace")
 
 
+def _token_candidates(text):
+    """Токены из вывода setup-token: экран Claude переносит токен (~108 знаков) по 80 колонок, даже в широком окне
+    (03.12.2026: сохранился обрезок в 79 знаков, 401). К найденному началу пробуем дописать следующие куски."""
+    clean = _ANSI.sub("", text or "")
+    out = []
+    for m in _TOKEN_RX.finditer(clean):
+        t, rest = m.group(0), clean[m.end():]
+        out.append(t)
+        for _ in range(3):
+            n = re.match(r"[ \t]*\r?\n?[ \t│|]*([A-Za-z0-9_-]+)(?=[\s│|]|\Z)", rest)
+            if not n:
+                break
+            t, rest = t + n.group(1), rest[n.end():]
+            out.append(t)
+    return out
+
+
+def _token_ok(token):
+    """Токен принят Anthropic? True / False (401) / None (нет связи — не знаем)."""
+    req = urllib.request.Request("https://api.anthropic.com/v1/models", headers={
+        "Authorization": "Bearer " + token, "anthropic-version": "2023-06-01", "anthropic-beta": "oauth-2025-04-20"})
+    if os.environ.get("MEMORYAI_TOKEN_CHECK"):           # тесты: принимаются только перечисленные
+        return token in os.environ["MEMORYAI_TOKEN_CHECK"].split(",")
+    try:
+        with _open(req, 15):
+            return True
+    except urllib.error.HTTPError as e:
+        return e.code != 401
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+
+
+def _token_pick(text):
+    """Самый длинный кандидат, которого принимает Anthropic; без связи — самый длинный, что кончается на «AA»."""
+    cands = sorted(set(_token_candidates(text)), key=len, reverse=True)
+    unknown = []
+    for t in cands:
+        ok = _token_ok(t)
+        if ok:
+            return t
+        if ok is None:
+            unknown.append(t)
+    return next((t for t in unknown if t.endswith("AA")), None)
+
+
 def account_cmd(argv):
     """memoryai.py account [list | add | remove <id|почта>]"""
     sub = argv[0] if argv else "list"
@@ -3334,8 +3501,16 @@ def account_cmd(argv):
             return 1
         print(T("account_add_intro"))
         rc, text = _pty_capture([claude, "setup-token"], _auth_env())
-        found = _TOKEN_RX.findall(_ANSI.sub("", text))
-        token = found[-1] if found else None
+        token = _token_pick(text)
+        if not token:
+            # Вход мог пройти, а токен не прочитаться с экрана: дать вставить его руками (ввод не виден).
+            print("\n" + T("account_add_paste_hint", rc=rc))
+            try:
+                import getpass
+                pasted = re.sub(r"\s+", "", getpass.getpass(T("account_add_paste")))
+            except (EOFError, KeyboardInterrupt):
+                pasted = ""
+            token = pasted if _TOKEN_RX.fullmatch(pasted) else None
         if not token:
             print("\n" + T("account_add_none", rc=rc))
             return 1
@@ -3491,7 +3666,135 @@ def approve_cmd(argv):
     return 3 if bad else 2
 
 
-def _launch_spawn(folder, prompt, name, token=None):
+# ---------------------------------------------------------------- «Запустить исполнителя?» (0.8.0)
+# 03.12.2026, Ник: «Сделай чтобы по кнопке из чатов можно было запускать, баннер бы спрашивал и я нажимал».
+# Диспетчер готовит бриф и зовёт `offer --brief <файл>`: сервер ставит в чат его сессии карточку и шлёт пуш, команда
+# сразу выходит. Сессию не запускает ни она, ни сервер: «Запустить» на карточке нажимает хозяин в приложении (JWT),
+# сервер отдаёт это один раз, и приложение кладёт слушателю тот же файл запроса, что лист «Новая сессия»
+# (req = id карточки — второй раз Мак его не запустит). У токена Мака ответа на карточку нет. Бриф — только из
+# папки брифов слушателя (_brief), как в листе. Подключение — личное: слушатель только на нём.
+_OFFER_ID = _APPROVE_ID
+
+
+def _brief_title(path):
+    """Первая содержательная строка брифа: «Memory AI: карточка …» из «# Memory AI: карточка …»."""
+    try:
+        with open(path, errors="replace") as f:
+            for line in f.read(4000).splitlines():
+                t = line.strip().lstrip("#").strip().strip("*").strip()
+                if t and not t.startswith("<!--"):
+                    return t
+    except OSError:
+        pass
+    return ""
+
+
+def offer_cmd(argv):
+    """`offer --brief <файл|id> [--title …]` → stdout: id карточки, код 0 (3 — нет подключения, слушателя или связи;
+    64 — не те аргументы или не бриф). `offer --cancel <id>` снимает карточку, `offer --state <id>` — её статус."""
+    if argv[:1] in (["--cancel"], ["--state"]):
+        if len(argv) != 2 or not _OFFER_ID.fullmatch(argv[1]):
+            print(T("offer_usage"), file=sys.stderr)
+            return 64
+        c = _personal()
+        if not c:
+            print(T("offer_no_conn"), file=sys.stderr)
+            return 3
+        if argv[0] == "--cancel":
+            st, r = call("POST", f"/cc/offer/{argv[1]}/cancel", {}, token=c["token"], timeout=10)
+        else:
+            st, r = call("GET", f"/cc/offer/{argv[1]}", token=c["token"], timeout=10)
+        if st != 200 or not isinstance(r, dict):
+            print(T("offer_fail", why=f"HTTP {st}" if st else T("approve_offline")), file=sys.stderr)
+            return 3
+        print(r.get("status") or "?")
+        return 0
+    a, i = {}, 0
+    while i < len(argv):
+        k = argv[i]
+        if k in ("--brief", "--title") and i + 1 < len(argv) and k[2:] not in a:
+            a[k[2:]] = argv[i + 1]
+            i += 2
+        else:
+            print(T("offer_usage"), file=sys.stderr)
+            return 64
+    arg = (a.get("brief") or "").strip()
+    if not arg:
+        print(T("offer_usage"), file=sys.stderr)
+        return 64
+    b = _brief(os.path.basename(arg))
+    if b and os.sep in arg and os.path.realpath(os.path.expanduser(arg)) != os.path.realpath(b[1]):
+        b = None                          # файл с тем же именем, но не из папки брифов
+    if not b:
+        print(T("offer_no_brief", path=arg, mark=BRIEF_MARK, dir=_tilde(_briefs_dir())), file=sys.stderr)
+        return 64
+    bid, path = b
+    title = re.sub(r"\s+", " ", (a.get("title") or "").strip() or _brief_title(path) or bid)[:200]
+    c = _personal()
+    if not c:
+        print(T("offer_no_conn"), file=sys.stderr)
+        return 3
+    mac = str(_launch_conf().get("sid") or "")
+    if not LAUNCH_SID.fullmatch(mac) or _launch_conf().get("off"):
+        print(T("offer_no_launcher"), file=sys.stderr)
+        return 3
+    body = {"brief": bid, "title": mask(title), "mac": mac, "cwd": os.getcwd()}
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
+    if _sid_ok(sid):
+        body["session_id"] = sid
+    st, r = call("POST", "/cc/offer", body, token=c["token"], timeout=15)
+    if st != 200 or not isinstance(r, dict) or not _OFFER_ID.fullmatch(str(r.get("id") or "")):
+        why = (r.get("message") or r.get("error")) if isinstance(r, dict) else None
+        if isinstance(r, dict) and r.get("error") == "no_launcher":
+            why = T("offer_no_launcher")
+        print(T("offer_fail", why=why or (T("approve_offline") if st == 0 else f"HTTP {st}")), file=sys.stderr)
+        return 3
+    print(r["id"], flush=True)
+    print(T("offer_again" if r.get("again") else "offer_sent", title=title, id=r["id"]), file=sys.stderr)
+    log(f"offer {r['id']}: {bid}{' (again)' if r.get('again') else ''}")
+    return 0
+
+
+def _token_settings(token, acc_env=None):
+    """Файл настроек {"env": {"CLAUDE_CODE_OAUTH_TOKEN": …}} для одной сессии → путь или None. Живёт 3 минуты:
+    сессия читает его при старте; старые файлы подметаются при каждом запуске."""
+    d = os.path.join(HOME, "run", "tok")
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        for f in os.listdir(d):
+            fp = os.path.join(d, f)
+            if time.time() - os.path.getmtime(fp) > 180:
+                os.unlink(fp)
+        fd, path = tempfile.mkstemp(prefix="s-", suffix=".json", dir=d)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"env": dict(acc_env or {}, CLAUDE_CODE_OAUTH_TOKEN=token)}, f)
+        os.chmod(path, 0o600)
+    except OSError:
+        return None
+    t = threading.Timer(180, lambda: os.path.exists(path) and os.unlink(path))
+    t.daemon = True
+    t.start()
+    return path
+
+
+def _acc_env(email):
+    """Кто этот аккаунт для хуков сессии: CLAUDE_CODE_ACCOUNT_UUID/ORGANIZATION_UUID/USER_EMAIL по почте из
+    claude-acc.json (ключи «acct/org» видели хуки сессий приложения). Без них хук сессии, запущенной с токеном
+    добавленного аккаунта, брал основной вход Мака из ~/.claude.json — а он на телефоне выключен, и сессия молчала:
+    «Тут?» ответила на Маке, а в Чатах пусто (03.12.2026, iOS №38)."""
+    seen = read_json(CLAUDE_ACC) or {}
+    email = str(email or "").strip().lower()
+    for key, v in seen.items() if isinstance(seen, dict) else []:
+        if isinstance(v, dict) and str(v.get("email") or "").strip().lower() == email and email:
+            acct, _, org = str(key).partition("/")
+            env = {"CLAUDE_CODE_ACCOUNT_UUID": acct, "CLAUDE_CODE_USER_EMAIL": str(v["email"])}
+            if org:
+                env["CLAUDE_CODE_ORGANIZATION_UUID"] = org
+            return env
+    return {}
+
+
+def _launch_spawn(folder, prompt, name, token=None, acc_env=None):
     """`claude --bg` в папке, не дожидаясь ответа → ((процесс, файл вывода), None) или (None, почему).
 
     Вывод — в файл, не в трубу. Первый `claude --bg` поднимает фоновую службу Claude Code, она наследует
@@ -3506,6 +3809,13 @@ def _launch_spawn(folder, prompt, name, token=None):
     env = _spawn_env()
     if token:
         env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+        env.update(acc_env or {})
+        # `claude --bg` отдаёт сессию службе `claude daemon` (заготовки bg-spare): окружение клиента до неё не доходит,
+        # и сессия шла под основным входом Мака — «другой аккаунт» упирался в чужой лимит (03.12.2026, iOS №38).
+        # Настройки сессии (--settings, env) служба применяет: токен — во временном файле 0600, файл убираем.
+        st = _token_settings(token, acc_env)
+        if st:
+            cmd[1:1] = ["--settings", st]
     try:
         proc = subprocess.Popen(cmd, cwd=folder, env=env, stdin=subprocess.DEVNULL, stdout=out,
                                 stderr=subprocess.STDOUT, start_new_session=True)
@@ -4052,16 +4362,7 @@ def _launch_briefs():
         return []
     out = []
     for mt, bid, path in sorted(items, reverse=True)[:LAUNCH_BRIEFS]:
-        title = ""
-        try:
-            with open(path, errors="replace") as f:
-                for line in f.read(4000).splitlines():
-                    t = line.strip().lstrip("#").strip().strip("*").strip()
-                    if t and not t.startswith("<!--"):
-                        title = t
-                        break
-        except OSError:
-            pass
+        title = _brief_title(path)
         if title:
             out.append((bid, int(mt), title))
     return out
@@ -4077,11 +4378,22 @@ def _launch_plan(st):
         plan.append("default " + os.path.normpath(default))
     # Аккаунты Claude: «account <id> ¦ <почта> ¦ <план> ¦ <последний выбранный 1|0> ¦ <лимит до, с> ¦ <текст лимита>».
     last = st.get("account") or MAIN_ACCOUNT
-    for x in _accounts()[:ACCOUNTS_MAX]:
+    accs = _accounts()[:ACCOUNTS_MAX]
+    # Последний выбранный в лимите до точного времени, а есть свободный — «последним» отдаём свободный: приложение
+    # ставит его по умолчанию, и Start не серый (03.12.2026, iOS №38: стоял app@… в лимите, ivanoffapp свободен).
+    now = time.time()
+    if any(x["id"] == last and int(x.get("until") or 0) > now for x in accs):
+        free = [x for x in accs if int(x.get("until") or 0) <= now]
+        if free:
+            last = free[0]["id"]
+    for x in accs:
         plan.append(f"account {x['id']}{s}{re.sub(r'[¦]', '', x['label'])[:70]}{s}{x['plan']}{s}{int(x['id'] == last)}"
                     f"{s}{x.get('until') or 0}{s}{x.get('limit') or ''}")
     plan += ["folder " + f for f in _launch_folders(st)]
+    launched = st.get("launched") if isinstance(st.get("launched"), dict) else {}
     for bid, mt, title in _launch_briefs():
+        if mt <= int(launched.get(bid) or 0):
+            continue                       # уже запущен с телефона (и с тех пор не менялся)
         head = f"brief {bid}{s}{mt}{s}"
         plan.append(head + re.sub(r"\s+", " ", title)[:max(10, 158 - len(head))])
     plan += [x for x in (st.get("done") or [])[-LAUNCH_DONE:] if isinstance(x, str)]
@@ -4176,13 +4488,14 @@ def _launch_begin(c, st, r):
     token = _account_token(aid) if aid != MAIN_ACCOUNT else None
     if aid != MAIN_ACCOUNT and not token:
         return fail(T("account_missing", id=accs[aid]["label"]))
-    run, why = _launch_spawn(folder, prompt, name, token)
+    run, why = _launch_spawn(folder, prompt, name, token, _acc_env(accs[aid]["label"]) if token else None)
     token = None
     if not run:
         return fail(why)
     t0 = time.time()
     return "run", {"req": req, "run": run, "t0": t0, "until": t0 + SPAWN_WAIT, "folder": folder, "shown": shown,
-                   "name": name, "account": aid, "label": (accs.get(aid) or {}).get("label") or aid}, None
+                   "name": name, "account": aid, "label": (accs.get(aid) or {}).get("label") or aid,
+                   "plan": (accs.get(aid) or {}).get("plan") or "", "brief": bid or None}, None
 
 
 def _launch_finish(c, st, job, late=False):
@@ -4205,6 +4518,12 @@ def _launch_finish(c, st, job, late=False):
                                               "items": []}, token=c["token"], timeout=10)
         chat = int(out.get("chat") or 0) if st2 == 200 and isinstance(out, dict) else 0
     log(f"launcher: {req[:8]} → {short} {real or '?'} chat {chat} in {shown} ({time.time() - job['t0']:.1f} s)")
+    if job.get("brief"):
+        # Запущенный бриф уходит из листа (03.12.2026: «Карточка …» и «№31» оставались, по ним жали Start ещё раз).
+        # Вернётся, если первый ответ — лимит или плохой вход (launcher_watch) или бриф изменят после запуска.
+        got = st.get("launched") if isinstance(st.get("launched"), dict) else {}
+        got[job["brief"]] = int(time.time())
+        st["launched"] = dict(sorted(got.items(), key=lambda kv: kv[1])[-LAUNCH_SEEN:])
     return (f"done {req}{s}ok{s}{short}{s}{chat}"[:160],
             T("spawn_ok", name=name, folder=shown, id=short))
 
@@ -4248,7 +4567,19 @@ def launcher_run(once=False):
         os.close(fd)
         return 0
     sent, sent_at, scan_at, plan, poll_at, watch_at = None, 0.0, 0.0, None, 0.0, 0.0
-    jobs, watches = [], []
+    jobs, watches, unsent = [], [], []
+
+    def took(got):
+        """Итог запуска ушёл на сервер? Нет (03.12.2026: «Connection refused», лист телефона ждал «Запускаю…»
+        без конца) — план и строки в чат шлём снова на следующем круге, а не через 10 минут."""
+        nonlocal sent, sent_at, plan, scan_at
+        plan, notes, ok = got
+        scan_at = time.time()
+        if ok:
+            sent, sent_at = plan, scan_at
+        else:
+            unsent.extend(notes)
+            sent = None
     try:
         while True:
             c = _personal()
@@ -4263,25 +4594,24 @@ def launcher_run(once=False):
             if jobs:
                 got = launcher_reap(c, st, jobs, watches)
                 if got is not None:
-                    sent = plan = got
-                    sent_at = scan_at = time.time()
+                    took(got)
                 st = _launch_conf()
             if watches and time.time() >= watch_at:
                 watch_at = time.time() + 3
                 got = launcher_watch(c, watches)
                 if got is not None:
-                    sent = plan = got
-                    sent_at = scan_at = time.time()
+                    took(got)
             now = time.time()
             if plan is None or now - scan_at >= LAUNCH_SCAN:
                 plan, scan_at = _launch_plan(st), now
             mark = hashlib.sha256(c["token"].encode()).hexdigest()[:16]
-            if plan != sent or now - sent_at >= LAUNCH_STATE_EVERY or st.get("hello") != mark:
+            if plan != sent or now - sent_at >= LAUNCH_STATE_EVERY or st.get("hello") != mark or unsent:
                 # Первый раз для этого подключения — строка в чат: без неё у чата нет last_at, и телефон его не видит.
                 items = [_launch_note(T("launcher_hello"))] if st.get("hello") != mark else []
-                code, _ = _launch_post(c, st, plan, items)
+                code, _ = _launch_post(c, st, plan, items + unsent[-10:])
                 if code == 200:
                     sent, sent_at = plan, now
+                    unsent.clear()
                     if items:
                         st["hello"] = mark
                         _launch_save(st)
@@ -4298,8 +4628,7 @@ def launcher_run(once=False):
                     if st["sid"] in (r.get("ready") or []):
                         got = launcher_take(c, st, jobs)
                         if got is not None:      # итоги и «недавние папки» уже в плане
-                            sent = plan = got
-                            sent_at = scan_at = time.time()
+                            took(got)
                         poll_at = 0.0            # take снял «слушает» — сразу снова опросить
                         continue
                 elif code == 401:
@@ -4355,9 +4684,17 @@ def launcher_watch(c, watches):
                 _account_limit(w["account"], None)
                 changed = True
             continue
+        if w.get("brief"):                 # сессия не заработала — бриф снова в листе
+            st = _launch_conf()
+            if isinstance(st.get("launched"), dict) and st["launched"].pop(w["brief"], None):
+                _launch_save(st)
+                changed = True
         if kind == "rate_limit":
             _account_limit(w["account"], re.sub(r"^.*?(resets?\b)", r"\1", text, flags=re.I) if "reset" in text.lower() else text)
-            msg = T("account_limit_hit", label=w["label"], text=text.replace("You've hit your ", "")[:120])
+            label = f"{w['label']} ({w['plan']})" if w.get("plan") else w["label"]
+            others = [x for x in _accounts() if x["id"] != w["account"] and not x.get("until")]
+            msg = T("account_limit_hit" if others else "account_limit_all", label=label,
+                    text=text.replace("You've hit your ", "")[:120])
             changed = True
         elif kind == "auth":
             msg = T("account_auth_bad", label=w["label"], text=text[:120])
@@ -4368,13 +4705,18 @@ def launcher_watch(c, watches):
         call("POST", "/cc/sync", {"session_id": w["sid"], "cwd": w["folder"], "version": VERSION,
                                   "items": [{"id": "launch-" + secrets.token_hex(6), "role": "assistant", "kind": "text",
                                              "text": "📱 " + msg, "ts": ts}]}, token=c["token"], timeout=10)
+        # Stop-хук на такой отказ не зовут: без этого шапка чата так и показывала «Работает» и
+        # «Думает…» (3.12.2026). Сервер ставит «Остановлено · лимит» (или «· ошибка») без пуша «Готово».
+        call("POST", "/cc/event", {"session_id": w["sid"], "event": "stop", "cwd": w["folder"], "version": VERSION,
+                                   "id": "launch-halt-" + w["sid"][:8], "synced": True,
+                                   "stopped": "limit" if kind == "rate_limit" else "failed"}, token=c["token"], timeout=10)
         notes.append(_launch_note(msg))
     if not changed and not notes:
         return None
     st = _launch_conf()
     plan = _launch_plan(st)
-    _launch_post(c, st, plan, notes)
-    return plan
+    code, _ = _launch_post(c, st, plan, notes)
+    return plan, notes, code == 200
 
 
 def launcher_reap(c, st, jobs, watches=None):
@@ -4394,6 +4736,7 @@ def launcher_reap(c, st, jobs, watches=None):
         notes.append(_launch_note(text))
         if watches is not None and j.get("sid") and WATCH_SECS and f"{LAUNCH_SEP}ok{LAUNCH_SEP}" in line:
             watches.append({"sid": j["sid"], "account": j.get("account") or MAIN_ACCOUNT, "label": j.get("label") or "",
+                            "plan": j.get("plan") or "", "brief": j.get("brief"),
                             "folder": j["folder"], "until": time.time() + WATCH_SECS})
     if not done:
         return None
@@ -4405,12 +4748,12 @@ def _launch_results(c, st, done, notes):
         st["done"] = ([x for x in st.get("done") or [] if isinstance(x, str)] + done)[-LAUNCH_DONE:]
     _launch_save(st)
     plan = _launch_plan(st)
-    _launch_post(c, st, plan, notes)
+    code, _ = _launch_post(c, st, plan, notes)
     # take ставит чату «работает»: служебный чат не работает — снова «готово» (event start, без задач и очереди).
     call("POST", "/cc/event", {"event": "start", "source": "launcher", "session_id": st["sid"],
                                "title": T("launcher_title"), "version": VERSION, "away": away()},
          token=c["token"], timeout=8)
-    return plan
+    return plan, notes, code == 200
 
 
 def launcher_take(c, st, jobs):
@@ -4572,6 +4915,8 @@ def main(argv):
         return account_cmd(argv[1:])
     if argv[:1] == ["approve"]:
         return approve_cmd(argv[1:])
+    if argv[:1] == ["offer"]:
+        return offer_cmd(argv[1:])
     if argv[:1] == ["disconnect"]:
         return disconnect_cmd()
     if len(argv) == 2 and argv[0] == "end-bg":
