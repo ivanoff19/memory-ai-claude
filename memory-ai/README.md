@@ -14,6 +14,33 @@ Your Claude Code sessions on your phone. Every session on your Mac becomes a cha
   phone when you're away (2 minutes), and back at the Mac the normal dialog shows instead.
   Questions with options stay on the Mac for now.
 - **Stop** a session from the phone. Claude wraps up in a sentence and stops.
+- **Start a new session from the phone.** In Chats → Claude Code tap **New session**: write the task
+  (or pick a dispatcher brief), choose the Mac and the folder, tap Start. A small listener on your Mac
+  (a LaunchAgent the plugin installs when you connect and removes when you disconnect) starts
+  `claude --bg` there even when no session is open, and the phone opens the new session's chat.
+  Only the app on your phone can send the request (a file only you can attach): not Claude on the
+  Mac, not Memo, not teammates. `memoryai.py launcher off|on` switches the listener.
+  - **Briefs** are the `.md` files in the briefs folder (`~/.memory-ai/briefs`, or `"briefs"` in
+    `~/.memory-ai/spawn.json`) whose first line is `<!-- memory-ai:brief -->` or whose name ends in
+    `-brief.md`. Other files there (ledgers, reports, patches) are not shown and can't be started.
+  - **Several Claude accounts.** The sheet has a **Claude account** row: your Mac's own `claude` sign-in, plus
+    any account you add. To add one, run this yourself in Terminal on the Mac (not through Claude):
+    `~/.memory-ai/bin/memoryai.py account add`. It runs `claude setup-token`; sign in with the other
+    account in the browser. The long-lived token goes straight into the Mac's keychain (item
+    `memoryai-claude-<id>`). It is never shown, logged or sent to the server, and only the session started with
+    that account gets it (as `CLAUDE_CODE_OAUTH_TOKEN`). The phone sees the email and plan only.
+    `memoryai.py account list` shows them, `memoryai.py account remove <email>` removes one.
+    When a new session hits its usage limit or the account's sign-in stopped working, its chat says so
+    and suggests another account; the sheet shows "limit until …" next to that account.
+  The 0.4.4 text commands (`new session: <task>`, `run <id>`) wait for a server update that marks
+  Memo's and teammates' messages; until then the plugin answers with a pointer to the button.
+- **Approve a release from the phone.** A deploy script calls
+  `~/.memory-ai/bin/memoryai.py approve --what "<what>" --target "<where>" --ref <commit>` before it
+  releases anything. A **Release?** card appears in the session's chat (or in **Deploys**) with
+  **Release** and **Cancel**. The command exits 0 only after you tap **Release** in the app, under your
+  own account. A yes works once, for that one request, and lapses after 30 minutes. Cancel, timeout or
+  Ctrl-C exit non-zero. Neither Claude, nor Memo, nor teammates, nor the Mac's own token can answer
+  the card. After the release, `memoryai.py approve --done <id> ok|fail` marks the card.
 - **Open a project to your team.** Share a folder with a Memory AI group: teammates see its
   sessions, write to Claude and press Stop. Permissions on your Mac stay yours.
 - **Work projects go to your company.** In a company in Memory AI, pick the company on the phone
@@ -104,6 +131,12 @@ Environment variables for Claude Code (for example in `~/.claude/settings.json` 
 | `MEMORYAI_AUTO=0` | Don't link on your own; use `/memory-ai:connect` |
 | `MEMORYAI_OFF=1` | Pause the plugin completely |
 | `MEMORYAI_LANG=en` / `ru` | Language of the plugin's messages |
+
+Sessions started from the phone run in the folder of the chat you wrote in (its project), effort
+high, permission mode auto, permissions asked on the phone. To choose the default folder and where
+briefs live, put `{"folder": "~/code/app", "briefs": "~/code/briefs"}` in `~/.memory-ai/spawn.json`
+(briefs default to `~/.memory-ai/briefs`). On the Mac, `claude agents` lists them and
+`claude attach <id>` opens one.
 
 ## Requirements
 
