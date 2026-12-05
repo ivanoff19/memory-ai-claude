@@ -13,6 +13,9 @@ PermissionRequest: вопрос уходит на телефон, хук ждё�
 Мака (клавиатура и мышь не трогались 2+ минуты), вернулся — обычный диалог. В Claude Desktop и
 VS Code диалог на Маке открыт рядом с хуком (кто ответил первым, тот и решил) — телефон
 спрашиваем после 30 с без касаний Мака (с 0.3.7). Нет сети — пробуем снова, а не теряем вопрос.
+Вопрос с вариантами (AskUserQuestion, с 0.8.8) идёт тем же путём: на телефоне карточка с вариантами, ответ
+возвращается в сессию полем answers. Фоновая сессия (claude --bg) терминала не имеет: её вопросы и
+разрешения уходят на телефон сразу, а не после 2 минут без клавиатуры.
 Что было с каждым вопросом — в ~/.memory-ai/log.txt («perm …»).
 
 Ход сессии (с 0.2.0) берётся из её transcript (transcript_path во входе каждого хука), а не из
@@ -85,7 +88,7 @@ club.memoryai.launcher, ставит connect и первый SessionStart, сн�
 
 Только стандартная библиотека и Python 3.9 (/usr/bin/python3 на macOS).
 Команды: connect start <почта> | connect work | connect wait | status | disconnect | tasks on|off|status|run |
-launcher on|off|status|run | approve … | offer … | hook <событие>.
+launcher on|off|status|run | approve … | offer … | limits on|off|status | statusline | hook <событие>.
 """
 import base64
 import copy
@@ -108,7 +111,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.8.6"
+VERSION = "0.8.9"
 BASE = os.environ.get("MEMORYAI_BASE", "https://memory.memoryai.club/api:0Zk38beL").rstrip("/")
 HOME = os.path.expanduser(os.environ.get("MEMORYAI_HOME", "~/.memory-ai"))
 CONF = os.path.join(HOME, "claude-code.json")
@@ -123,6 +126,7 @@ QUEUE = os.path.join(HOME, "queue")         # <session_id> — с телефон
 PERMS = os.path.join(HOME, "perm")          # <session_id>~<pid>.json — хук ждёт ответа о разрешении
 OUTBOX = os.path.join(HOME, "outbox")       # <мс>-<rnd>.json — событие, не ушедшее без сети: уйдёт позже, по порядку
 RUN = os.path.join(HOME, "run")             # <session_id>.json — процесс Claude Code сессии: pid, transcript
+LAUNCHED = os.path.join(HOME, "launched")   # <session_id>.json — сессию запустил телефон: под каким аккаунтом Claude
 TASKS = os.path.join(HOME, "tasks")         # <id>.json/.out/.err — задача из канала идёт на этом Маке
 TASKS_CONF = os.path.join(HOME, "tasks.json")   # {on, claude, since, seen}: приёмщик задач
 BIN = os.path.join(HOME, "bin", "memoryai.py")  # копия скрипта для launchd: путь плагина меняется с версией
@@ -165,7 +169,9 @@ MAX_LISTEN = 11 * 3600         # ожидатель живёт до 11 часо�
 PERM_WAIT = 600                # столько ждём «да / нет» с телефона (как PERM_TTL на сервере)
 ASK_AFTER = 30                 # Claude Desktop, VS Code: вопрос уже на экране Мака; Мак не трогали столько — и на телефон
 PERM_RETRY = 3                 # сервер не ответил (VPN, обрыв) — спросить телефон снова через столько секунд
-# Ответ — выбор варианта, а не «да / нет»: на телефоне таких кнопок пока нет, вопрос остаётся на Маке.
+# Вопрос с вариантами (№66, 05.12.2026): на телефон уходят сами вопросы, ответ — поле answers
+# ({текст вопроса: выбранный вариант}), «Пропустить» — отказ. До 0.8.8 такой вопрос оставался на Маке,
+# и фоновая сессия висела, пока Ник не заглянет в приложение Claude.
 ASK_TOOLS = {"AskUserQuestion"}
 MAX_TEXT = 30000
 FILE_MAX = 26 * 1024 * 1024    # файл с телефона (на сервере лимит 25 МБ)
@@ -369,6 +375,26 @@ def _tls():
 _ME_ACC = []
 _HOOK_SID = [None]  # session_id хука этого процесса
 _ACC = {}           # session_id → аккаунт Claude чужой сессии (сторож, очередь OUTBOX): из run/<sid>.json
+# Сессия, запущенная с телефона (Чаты → New session): кто её аккаунт — «ключ|почта» в env из файла --settings
+# (_launch_settings) и launched/<sid>.json, когда слушатель узнал её id. CLAUDE_CODE_ACCOUNT_UUID/ORGANIZATION_UUID/
+# USER_EMAIL Claude Code из файла настроек не берёт («no settings file can set this key»), а окружение `claude --bg`
+# до службы `claude daemon` не доходит: хук брал основной вход Мака из ~/.claude.json, скрытый в «Чатах», и молчал —
+# на телефоне чат пустой и «Done», хотя сессия на Маке ответила (03.12.2026, iOS №38, №42, №43).
+LAUNCH_ACC_ENV = "MEMORYAI_LAUNCH_ACC"
+
+
+def _launched_acc():
+    """Сессия этого процесса запущена с телефона → (ключ «acct/org» или "", почта), иначе None."""
+    v = os.environ.get(LAUNCH_ACC_ENV)
+    if v is None:
+        sid = _HOOK_SID[0] or os.environ.get("CLAUDE_CODE_SESSION_ID")
+        r = read_json(os.path.join(LAUNCHED, sid + ".json")) if _sid_ok(sid) else None
+        if not isinstance(r, dict):
+            return None
+        v = f"{r.get('acc') or ''}|{r.get('email') or ''}"
+    key, _, email = str(v).partition("|")
+    key = key.strip().lower()
+    return (key if re.fullmatch(r"[0-9a-f-]{8,40}(?:/[0-9a-f-]{8,40})?", key) else "", email.strip()[:120])
 
 
 def claude_account():
@@ -376,6 +402,16 @@ def claude_account():
     Приложение Claude даёт его каждому процессу сессии в env (хуки наследуют); терминальный claude
     и боты — логин из ~/.claude.json. Ключ, не почта: у одной почты бывает несколько организаций."""
     if not _ME_ACC:
+        la = _launched_acc()
+        if la is not None:
+            # Запуск с телефона — согласие хозяина: сессия идёт в «Чаты», даже если её аккаунт там не показан
+            # (ask / off) или ещё не встречался. Заголовок аккаунта — только у показанного (on): иначе сервер
+            # ответил бы 403 claude_account. Без заголовка сервер сессию принимает (как вход ключом API).
+            e = (read_json(CLAUDE_ACC) or {}).get(la[0]) if la[0] else None
+            on = isinstance(e, dict) and e.get("state") == "on"
+            _ME_ACC.append([la[0], la[1] if "@" in la[1] and la[1].isascii() and " " not in la[1] else "", "phone"]
+                           if on else None)
+            return _ME_ACC[0]
         acct = os.environ.get("CLAUDE_CODE_ACCOUNT_UUID") or ""
         org = os.environ.get("CLAUDE_CODE_ORGANIZATION_UUID") or ""
         email = os.environ.get("CLAUDE_CODE_USER_EMAIL") or ""
@@ -695,6 +731,21 @@ _T = {
                     "~/.memory-ai/bin/memoryai.py account add",
                     "Add and remove Claude accounts yourself in Terminal, not through Claude: "
                     "~/.memory-ai/bin/memoryai.py account add"),
+    "limits_on": ("Лимиты подписки включены: Claude Code отдаёт их статус-строке плагина, телефон покажет их после "
+                  "следующего ответа в сессии.",
+                  "Plan limits are on: Claude Code hands them to the plugin's status line; the phone shows them after "
+                  "the next reply in a session."),
+    "limits_off": ("Статус-строка плагина выключена, лимиты на телефон не идут.",
+                   "The plugin's status line is off; limits are not sent to the phone."),
+    "limits_is_on": ("Лимиты подписки идут на телефон (статус-строка плагина).",
+                     "Plan limits go to the phone (the plugin's status line)."),
+    "limits_is_off": ("Лимиты подписки на телефон не идут. Включить: ~/.memory-ai/bin/memoryai.py limits on",
+                      "Plan limits are not sent to the phone. Turn on: ~/.memory-ai/bin/memoryai.py limits on"),
+    "limits_taken": ("В ~/.claude/settings.json уже своя статус-строка, её не трогаю. Чтобы лимиты шли на телефон, "
+                     "передайте её вход ещё и в: {cmd}",
+                     "~/.claude/settings.json already has its own status line; leaving it alone. To send limits to "
+                     "the phone, also pipe its input to: {cmd}"),
+    "limits_bad_settings": ("Не читается {path} — ничего не меняю.", "Can't read {path}; changing nothing."),
     "account_none": ("На этом Маке нет входа в Claude Code: запустите claude и войдите.",
                      "No Claude Code sign-in on this Mac: run claude and sign in."),
     "account_limited": (" — лимит, {text}", " — limit, {text}"),
@@ -2142,6 +2193,9 @@ def _sync_post(c, inp, p, items, backfill, act, state=None, deadline=None):
         body["usage"] = dict(use, **{k: v for k, v in p.info.items() if v})
         if p.files:
             body["usage"]["files"] = p.files[-FILES_MAX:]
+        rl = _session_limits(inp["session_id"])
+        if rl:
+            body["usage"]["rl"] = rl               # лимиты подписки (0.8.9): кнопка в шапке сессии
     if p.arts_dirty:
         body["arts"] = p.arts[-ARTS_MAX:]
     tmo = 60 if any(i.get("files") for i in items) else 15
@@ -2814,7 +2868,26 @@ def _hosted():
     return (os.environ.get("CLAUDE_CODE_ENTRYPOINT") or "cli") != "cli"
 
 
+def _background():
+    """Фоновая сессия (claude --bg, исполнитель): терминала нет, вопрос на Маке никто не увидит."""
+    return bool(os.environ.get("CLAUDE_JOB_DIR")) or os.environ.get("CLAUDE_CODE_SESSION_ATTENDED") == "0"
+
+
+def _ask_questions(ti):
+    out = []
+    for q in ti.get("questions") if isinstance(ti.get("questions"), list) else []:
+        if isinstance(q, dict) and str(q.get("question") or "").strip():
+            out.append({"question": mask(str(q["question"]))[:1000], "header": str(q.get("header") or "")[:60],
+                        "multiSelect": bool(q.get("multiSelect")),
+                        "options": [{"label": mask(str(o.get("label") or ""))[:200],
+                                     "description": mask(str(o.get("description") or ""))[:600]}
+                                    for o in (q.get("options") or []) if isinstance(o, dict) and o.get("label")][:6]})
+    return out[:4]
+
+
 def _perm_key(tool, ti):
+    if tool in ASK_TOOLS and isinstance(ti, dict):      # после ответа во вводе появляются answers
+        ti = {"questions": ti.get("questions")}
     raw = json.dumps(ti, sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha1(f"{tool}|{raw}".encode()).hexdigest()[:16]
 
@@ -2854,13 +2927,16 @@ def hook_permission(c, inp):
     tool = str(inp.get("tool_name") or "")
     ti = inp.get("tool_input") if isinstance(inp.get("tool_input"), dict) else {}
     task = bool(os.environ.get("MEMORYAI_TASK"))     # задача из канала: claude -p, диалога на Маке нет
-    hosted = _hosted() and not task
-    tag = f"perm {sid[:8]} {tool}" + (" task" if task else "")
+    bg = _background() and not task                  # фоновая: терминала нет, спросить телефон сразу
+    hosted = _hosted() and not task and not bg
+    ask = tool in ASK_TOOLS
+    questions = _ask_questions(ti) if ask else []
+    tag = f"perm {sid[:8]} {tool}" + (" task" if task else " bg" if bg else "")
     idle = idle_seconds()
-    if tool in ASK_TOOLS and not task:
-        log(f"{tag}: question with options, left to the Mac")
+    if ask and not questions:
+        log(f"{tag}: question without text, left to the Mac")
         return
-    if not hosted and not task and idle < AWAY_AFTER:
+    if not hosted and not task and not bg and idle < AWAY_AFTER:
         log(f"{tag}: at the Mac ({int(idle)}s), terminal dialog")
         return
     _mkdirs()
@@ -2876,8 +2952,9 @@ def hook_permission(c, inp):
             signal.signal(sig, _quit)
         except (OSError, ValueError):
             pass
-    wait = 0 if task else ASK_AFTER if hosted else AWAY_AFTER
+    wait = 0 if task or bg else ASK_AFTER if hosted else AWAY_AFTER
     detail = (ti.get("command") if tool == "Bash" else ti.get("plan") if tool == "ExitPlanMode"
+              else "\n".join(q["question"] for q in questions) if ask
               else json.dumps(ti, ensure_ascii=False, indent=1))
     pid, decided, why, net = None, False, "mac", False
     end = time.time() + PERM_WAIT
@@ -2893,10 +2970,12 @@ def hook_permission(c, inp):
                     continue
                 if not net:
                     spawn_sync(inp)            # на телефоне виден ход до вопроса
-                st, r = call("POST", "/cc/perm", {"session_id": sid, "cwd": inp.get("cwd"),
-                                                  "session_title": inp.get("session_title"), "tool": tool,
-                                                  "title": mask(_perm_title(tool, ti)), "detail": clip(detail, 1500)},
-                             token=c["token"])
+                body = {"session_id": sid, "cwd": inp.get("cwd"), "session_title": inp.get("session_title"),
+                        "tool": tool, "title": mask(questions[0]["question"][:200] if ask else _perm_title(tool, ti)),
+                        "detail": clip(detail, 1500)}
+                if ask:
+                    body["questions"] = questions
+                st, r = call("POST", "/cc/perm", body, token=c["token"])
                 if st == 200 and r.get("off"):
                     log(f"{tag}: permissions from the phone are off for this Mac")
                     return
@@ -2918,7 +2997,7 @@ def hook_permission(c, inp):
                 time.sleep(PERM_RETRY)
                 continue
             time.sleep(2)
-            if not hosted and not task and idle_seconds() < BACK_AFTER:   # вернулся к Маку — решит в диалоге
+            if not hosted and not task and not bg and idle_seconds() < BACK_AFTER:   # вернулся к Маку — решит в диалоге
                 log(f"{tag}: back at the Mac")
                 return
             st, p = call("GET", f"/cc/perm/{pid}", token=c["token"])
@@ -2927,6 +3006,17 @@ def hook_permission(c, inp):
                 log(f"{tag}: server said {st}")
                 return
             s = p.get("status") if st == 200 else None
+            if s == "allow" and ask:
+                decided = True
+                answers = p.get("answers") if isinstance(p.get("answers"), dict) else None
+                if not answers:                        # старый клиент нажал «Разрешить»: ответа нет — диалог на Маке
+                    log(f"{tag}: allowed without answers, left to the Mac")
+                    return
+                d = {"behavior": "allow", "updatedInput": {**ti, "answers": {str(k): str(v) for k, v in answers.items()}}}
+                print(json.dumps({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": d}},
+                                 ensure_ascii=False))
+                log(f"{tag}: answered on the phone")
+                return
             if s == "allow":
                 decided = True
                 d = {"behavior": "allow"}
@@ -2939,8 +3029,14 @@ def hook_permission(c, inp):
             if s == "deny":
                 decided = True
                 note = (p.get("note") or "").strip()
-                msg = (f"The user declined this from their phone and wrote: {note}" if note
-                       else "The user declined this from their phone (Memory AI). Do not retry it; ask or do something else.")
+                if ask:
+                    msg = (f"The user answered from their phone (Memory AI) in their own words instead of picking "
+                           f"an option: {note}" if note else
+                           "The user skipped this question on their phone (Memory AI). Go on with your best judgment "
+                           "and say what you assumed; do not ask the same question again right away.")
+                else:
+                    msg = (f"The user declined this from their phone and wrote: {note}" if note
+                           else "The user declined this from their phone (Memory AI). Do not retry it; ask or do something else.")
                 print(json.dumps({"hookSpecificOutput": {"hookEventName": "PermissionRequest",
                                                          "decision": {"behavior": "deny", "message": msg}}},
                                  ensure_ascii=False))
@@ -3079,7 +3175,7 @@ _SPAWN_KEEP_ENV = {"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE
                    "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_SKIP_BEDROCK_AUTH", "CLAUDE_CODE_SKIP_VERTEX_AUTH",
                    "CLAUDE_CODE_API_KEY_HELPER_TTL_MS"}
 _SPAWN_DROP_ENV = {"CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_PROJECT_DIR", "CLAUDE_ENV_FILE",
-                   "MEMORYAI_OFF", "MEMORYAI_IDLE", "MEMORYAI_TASK"}
+                   "MEMORYAI_OFF", "MEMORYAI_IDLE", "MEMORYAI_TASK", "MEMORYAI_LAUNCH_ACC"}
 _YES = r"(?:(?:да|ок|ok|okay|yes|ага)[,!.]?\s+)?"
 _NEW_RX = re.compile(r"\A\s*" + _YES + r"/?(?:(?:запусти(?:ть)?|создай|открой|начни|start|open|create)\s+)?"
                      r"(?:нов(?:ая|ую)\s+сесси[яю]|new\s+session)(?:\s+(?:в|in)\s+(?P<folder>[^\n:—–]+?))?"
@@ -3755,9 +3851,10 @@ def offer_cmd(argv):
     return 0
 
 
-def _token_settings(token, acc_env=None):
-    """Файл настроек {"env": {"CLAUDE_CODE_OAUTH_TOKEN": …}} для одной сессии → путь или None. Живёт 3 минуты:
-    сессия читает его при старте; старые файлы подметаются при каждом запуске."""
+def _launch_settings(env):
+    """Файл настроек {"env": {…}} одной сессии с телефона → путь или None: токен добавленного аккаунта и кто её
+    аккаунт для хуков (MEMORYAI_LAUNCH_ACC). 0600, живёт 3 минуты: сессия читает его при старте, дальше хуки
+    узнают аккаунт по launched/<sid>.json; старые файлы подметаются при каждом запуске."""
     d = os.path.join(HOME, "run", "tok")
     try:
         os.makedirs(d, mode=0o700, exist_ok=True)
@@ -3767,7 +3864,7 @@ def _token_settings(token, acc_env=None):
                 os.unlink(fp)
         fd, path = tempfile.mkstemp(prefix="s-", suffix=".json", dir=d)
         with os.fdopen(fd, "w") as f:
-            json.dump({"env": dict(acc_env or {}, CLAUDE_CODE_OAUTH_TOKEN=token)}, f)
+            json.dump({"env": env}, f)
         os.chmod(path, 0o600)
     except OSError:
         return None
@@ -3777,24 +3874,43 @@ def _token_settings(token, acc_env=None):
     return path
 
 
-def _acc_env(email):
-    """Кто этот аккаунт для хуков сессии: CLAUDE_CODE_ACCOUNT_UUID/ORGANIZATION_UUID/USER_EMAIL по почте из
-    claude-acc.json (ключи «acct/org» видели хуки сессий приложения). Без них хук сессии, запущенной с токеном
-    добавленного аккаунта, брал основной вход Мака из ~/.claude.json — а он на телефоне выключен, и сессия молчала:
-    «Тут?» ответила на Маке, а в Чатах пусто (03.12.2026, iOS №38)."""
+def _launch_acc(aid, label):
+    """Аккаунт Claude запускаемой сессии для её хуков → (ключ «acct/org» или "", почта). Основной вход — из
+    ~/.claude.json (его же берёт терминальный claude); добавленный — ключ, под которым его видели хуки сессий
+    приложения (claude-acc.json, по почте). Не встречался — "" (хук пошлёт сессию без заголовка аккаунта)."""
+    email = str(label or "").strip()
+    if aid == MAIN_ACCOUNT:
+        j = read_json(os.path.expanduser(os.environ.get("MEMORYAI_CLAUDE_JSON") or "~/.claude.json")) or {}
+        o = j.get("oauthAccount") if isinstance(j, dict) else None
+        if isinstance(o, dict):
+            acct, org = (str(o.get(k) or "").strip().lower() for k in ("accountUuid", "organizationUuid"))
+            if re.fullmatch(r"[0-9a-f-]{8,40}", acct):
+                return acct + ("/" + org if re.fullmatch(r"[0-9a-f-]{8,40}", org) else ""), \
+                    str(o.get("emailAddress") or email).strip()
+        return "", email
     seen = read_json(CLAUDE_ACC) or {}
-    email = str(email or "").strip().lower()
-    for key, v in seen.items() if isinstance(seen, dict) else []:
-        if isinstance(v, dict) and str(v.get("email") or "").strip().lower() == email and email:
-            acct, _, org = str(key).partition("/")
-            env = {"CLAUDE_CODE_ACCOUNT_UUID": acct, "CLAUDE_CODE_USER_EMAIL": str(v["email"])}
-            if org:
-                env["CLAUDE_CODE_ORGANIZATION_UUID"] = org
-            return env
-    return {}
+    low = email.lower()
+    for key, v in seen.items() if isinstance(seen, dict) and low else []:
+        if isinstance(v, dict) and str(v.get("email") or "").strip().lower() == low:
+            return str(key), email
+    return "", email
 
 
-def _launch_spawn(folder, prompt, name, token=None, acc_env=None):
+def _launch_mark(sid, acc):
+    """launched/<sid>.json: хуки сессии узнают, что её запустил телефон и под каким аккаунтом, и после того,
+    как файл настроек убран. Метки старше 30 дней подметаются."""
+    try:
+        os.makedirs(LAUNCHED, mode=0o700, exist_ok=True)
+        for f in os.listdir(LAUNCHED):
+            fp = os.path.join(LAUNCHED, f)
+            if time.time() - os.path.getmtime(fp) > 30 * 86400:
+                os.unlink(fp)
+        write_json(os.path.join(LAUNCHED, sid + ".json"), {"acc": acc[0], "email": acc[1], "at": int(time.time())})
+    except OSError:
+        pass
+
+
+def _launch_spawn(folder, prompt, name, token=None, acc=None):
     """`claude --bg` в папке, не дожидаясь ответа → ((процесс, файл вывода), None) или (None, почему).
 
     Вывод — в файл, не в трубу. Первый `claude --bg` поднимает фоновую службу Claude Code, она наследует
@@ -3807,15 +3923,18 @@ def _launch_spawn(folder, prompt, name, token=None, acc_env=None):
     out = tempfile.TemporaryFile()
     cmd = [claude, "--bg", "--effort", SPAWN_EFFORT, "--permission-mode", SPAWN_MODE, "--name", name, prompt]
     env = _spawn_env()
+    # `claude --bg` отдаёт сессию службе `claude daemon` (заготовки bg-spare): окружение клиента до неё не доходит,
+    # и сессия шла под основным входом Мака — «другой аккаунт» упирался в чужой лимит (03.12.2026, iOS №38).
+    # Настройки сессии (--settings, env) служба применяет: токен и аккаунт для хуков — во временном файле 0600.
+    sett = {"MEMORYAI_TASK": "phone"}
+    if acc is not None:
+        sett[LAUNCH_ACC_ENV] = f"{acc[0]}|{acc[1]}"
+        env[LAUNCH_ACC_ENV] = sett[LAUNCH_ACC_ENV]
     if token:
-        env["CLAUDE_CODE_OAUTH_TOKEN"] = token
-        env.update(acc_env or {})
-        # `claude --bg` отдаёт сессию службе `claude daemon` (заготовки bg-spare): окружение клиента до неё не доходит,
-        # и сессия шла под основным входом Мака — «другой аккаунт» упирался в чужой лимит (03.12.2026, iOS №38).
-        # Настройки сессии (--settings, env) служба применяет: токен — во временном файле 0600, файл убираем.
-        st = _token_settings(token, acc_env)
-        if st:
-            cmd[1:1] = ["--settings", st]
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = sett["CLAUDE_CODE_OAUTH_TOKEN"] = token
+    st = _launch_settings(sett)
+    if st:
+        cmd[1:1] = ["--settings", st]
     try:
         proc = subprocess.Popen(cmd, cwd=folder, env=env, stdin=subprocess.DEVNULL, stdout=out,
                                 stderr=subprocess.STDOUT, start_new_session=True)
@@ -3852,7 +3971,7 @@ def _launch_end(run, wait=None):
 def _launch(folder, prompt, name, until=None):
     """`claude --bg` и ждать его ответа → (короткий id, None) или (None, почему)."""
     wait = SPAWN_WAIT if until is None else max(3, min(SPAWN_WAIT, until - time.time()))
-    run, why = _launch_spawn(folder, prompt, name)
+    run, why = _launch_spawn(folder, prompt, name, acc=_launch_acc(MAIN_ACCOUNT, ""))
     if not run:
         return None, why
     try:
@@ -4488,14 +4607,16 @@ def _launch_begin(c, st, r):
     token = _account_token(aid) if aid != MAIN_ACCOUNT else None
     if aid != MAIN_ACCOUNT and not token:
         return fail(T("account_missing", id=accs[aid]["label"]))
-    run, why = _launch_spawn(folder, prompt, name, token, _acc_env(accs[aid]["label"]) if token else None)
+    acc = _launch_acc(aid, (accs.get(aid) or {}).get("label"))
+    run, why = _launch_spawn(folder, prompt, name, token, acc)
     token = None
     if not run:
         return fail(why)
     t0 = time.time()
     return "run", {"req": req, "run": run, "t0": t0, "until": t0 + SPAWN_WAIT, "folder": folder, "shown": shown,
                    "name": name, "account": aid, "label": (accs.get(aid) or {}).get("label") or aid,
-                   "plan": (accs.get(aid) or {}).get("plan") or "", "brief": bid or None}, None
+                   "plan": (accs.get(aid) or {}).get("plan") or "", "brief": bid or None,
+                   "acc": list(acc)}, None
 
 
 def _launch_finish(c, st, job, late=False):
@@ -4511,6 +4632,8 @@ def _launch_finish(c, st, job, late=False):
     st["account"] = job.get("account") or MAIN_ACCOUNT
     real = _launch_session(short, folder, name, job["t0"])
     job["sid"] = real
+    if real and job.get("acc"):
+        _launch_mark(real, job["acc"])
     chat = 0
     if real and not work_for(folder):
         # Чат новой сессии заводим сразу (то же, что сделает её SessionStart): телефон откроет его по номеру.
@@ -4893,9 +5016,145 @@ def run_hook(name):
         return 0
 
 
+# ---------------------------------------------------------------- лимиты подписки (0.8.9, iOS №57)
+# 05.12.2026, Ник: «Usage нигде не работает!! Ни Claude ни Codex». Кнопка лимитов в шапке сессии (iOS №49)
+# читает usage.rl, а плагин его не слал. Свои цифры Claude Code отдаёт только статус-строке: stdin statusLine,
+# rate_limits.five_hour / seven_day (used_percentage, resets_at в секундах) — у подписки, после первого ответа.
+# `limits on` ставит `memoryai.py statusline` статус-строкой в ~/.claude/settings.json (если своей там нет); она
+# кладёт окна сессии в limits.json, синк шлёт их в usage.rl. Ни токенов, ни сети: только то, что дал Claude Code.
+LIMITS = os.path.join(HOME, "limits.json")
+LIMITS_KEEP = 8 * 86400        # окна сессии, молчащей дольше недели, не нужны
+LIMITS_MAX = 200               # сессий в limits.json
+LIMITS_TOUCH = 600             # те же цифры переписывать не чаще раза в 10 минут
+CLAUDE_SETTINGS = os.path.expanduser(os.environ.get("MEMORYAI_CLAUDE_SETTINGS") or "~/.claude/settings.json")
+_RL_WIN = {"five_hour": ("5h", 300), "seven_day": ("7d", 10080)}
+_SID_RX = re.compile(r"[A-Za-z0-9_-]{8,80}")
+
+
+def _num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) < 1e15
+
+
+def _rl_windows(rl):
+    """rate_limits статус-строки → [{id, pct, reset (мс), win (мин)}]: «5h», «7d», «7d_opus»…"""
+    out = []
+    for k, w in (rl.items() if isinstance(rl, dict) else ()):
+        if not isinstance(w, dict) or not isinstance(k, str):
+            continue
+        if k in _RL_WIN:
+            rid, win = _RL_WIN[k]
+        elif re.fullmatch(r"seven_day_[a-z0-9]{1,14}", k):
+            rid, win = "7d_" + k[10:], 10080
+        else:
+            continue                           # spend_limit и прочее — не окна подписки
+        pct = w.get("used_percentage")
+        if not _num(pct):
+            continue
+        x = {"id": rid, "pct": round(min(100.0, max(0.0, float(pct))), 1), "win": win}
+        if _num(w.get("resets_at")) and w["resets_at"] > 0:
+            x["reset"] = int(w["resets_at"] * 1000)
+        out.append(x)
+    return out[:6]
+
+
+def _live_limits(rl, now=None):
+    """Без окон, которые уже сбросились: их старый процент ничего не значит."""
+    ms = (time.time() if now is None else now) * 1000
+    return [w for w in rl or [] if isinstance(w, dict) and not (_num(w.get("reset")) and w["reset"] <= ms)]
+
+
+def _keep_limits(sid, rl):
+    a = read_json(LIMITS)
+    by = a.get("s") if isinstance(a, dict) and isinstance(a.get("s"), dict) else {}
+    now = int(time.time())
+    old = by.get(sid) if isinstance(by.get(sid), dict) else {}
+    if old.get("rl") == rl and now - int(old.get("at") or 0) < LIMITS_TOUCH:
+        return
+    by[sid] = {"rl": rl, "at": now}
+    live = sorted(((k, v) for k, v in by.items() if isinstance(v, dict) and now - int(v.get("at") or 0) < LIMITS_KEEP),
+                  key=lambda kv: -int(kv[1].get("at") or 0))[:LIMITS_MAX]
+    write_json(LIMITS, {"s": dict(live)})
+
+
+def _session_limits(sid):
+    a = read_json(LIMITS)
+    e = (a.get("s") or {}).get(str(sid)) if isinstance(a, dict) and isinstance(a.get("s"), dict) else None
+    return _live_limits(e.get("rl")) if isinstance(e, dict) else []
+
+
+def statusline_cmd():
+    """Статус-строка Claude Code: запомнить лимиты сессии и показать их коротко («5h 62% · 7d 29%»)."""
+    try:
+        inp = json.loads(sys.stdin.read(512 * 1024) or "{}")
+    except (ValueError, OSError):
+        inp = {}
+    inp = inp if isinstance(inp, dict) else {}
+    rl = _rl_windows(inp.get("rate_limits"))
+    sid = str(inp.get("session_id") or "")
+    if rl and _SID_RX.fullmatch(sid):
+        try:
+            _keep_limits(sid, rl)
+        except OSError as e:
+            log(f"statusline: {e}")
+    line = " · ".join(f"{w['id'].replace('_', ' ')} {int(round(w['pct']))}%" for w in _live_limits(rl))
+    if line:
+        print(line)
+    return 0
+
+
+def _statusline_cmdline():
+    return f"/usr/bin/python3 {BIN} statusline"
+
+
+def limits_cmd(sub):
+    """memoryai.py limits on|off|status — статус-строка плагина, через которую Claude Code отдаёт лимиты."""
+    if os.path.exists(CLAUDE_SETTINGS):
+        s = read_json(CLAUDE_SETTINGS)
+        if not isinstance(s, dict):
+            print(T("limits_bad_settings", path=CLAUDE_SETTINGS))
+            return 1
+    else:
+        s = {}
+    cur = s.get("statusLine")
+    ours = isinstance(cur, dict) and "memoryai.py statusline" in str(cur.get("command") or "")
+    if sub == "on":
+        if cur and not ours:
+            print(T("limits_taken", cmd=_statusline_cmdline()))
+            return 1
+        _copy_bin()
+        s["statusLine"] = {"type": "command", "command": _statusline_cmdline(), "padding": 0}
+    elif sub == "off":
+        if not ours:
+            print(T("limits_off"))
+            return 0
+        s.pop("statusLine", None)
+    else:
+        print(T("limits_is_on" if ours else "limits_is_off"))
+        a = read_json(LIMITS)
+        by = a.get("s") if isinstance(a, dict) and isinstance(a.get("s"), dict) else {}
+        last = max((v for v in by.values() if isinstance(v, dict)), key=lambda v: int(v.get("at") or 0), default=None)
+        if last and _live_limits(last.get("rl")):
+            print(" · ".join(f"{w['id']} {w['pct']:g}%" for w in _live_limits(last.get("rl"))))
+        return 0
+    os.makedirs(os.path.dirname(CLAUDE_SETTINGS), exist_ok=True)
+    tmp = f"{CLAUDE_SETTINGS}.{os.getpid()}.tmp"
+    mode = os.stat(CLAUDE_SETTINGS).st_mode & 0o777 if os.path.exists(CLAUDE_SETTINGS) else 0o644
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as f:
+        json.dump(s, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, CLAUDE_SETTINGS)
+    print(T("limits_on" if sub == "on" else "limits_off"))
+    return 0
+
+
 def main(argv):
     if len(argv) >= 2 and argv[0] == "hook":
         return run_hook(argv[1])
+    if argv[:1] == ["statusline"]:
+        return statusline_cmd()
+    if argv[:1] == ["limits"]:
+        return limits_cmd(argv[1] if len(argv) > 1 else "status")
     if argv[:2] == ["connect", "start"]:
         return connect_start(" ".join(argv[2:]))
     if argv[:2] == ["connect", "work"]:
