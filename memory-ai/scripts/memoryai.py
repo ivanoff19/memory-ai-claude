@@ -111,7 +111,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.8.9"
+VERSION = "0.8.10"
 BASE = os.environ.get("MEMORYAI_BASE", "https://memory.memoryai.club/api:0Zk38beL").rstrip("/")
 HOME = os.path.expanduser(os.environ.get("MEMORYAI_HOME", "~/.memory-ai"))
 CONF = os.path.join(HOME, "claude-code.json")
@@ -2193,9 +2193,11 @@ def _sync_post(c, inp, p, items, backfill, act, state=None, deadline=None):
         body["usage"] = dict(use, **{k: v for k, v in p.info.items() if v})
         if p.files:
             body["usage"]["files"] = p.files[-FILES_MAX:]
-        rl = _session_limits(inp["session_id"])
+        acc = _acc_for(body)
+        rl = _session_limits(inp["session_id"], acc[0] if acc else "")
         if rl:
-            body["usage"]["rl"] = rl               # лимиты подписки (0.8.9): кнопка в шапке сессии
+            body["usage"]["rl"] = rl               # лимиты подписки (0.8.9): кнопка в шапке сессии; на каждом
+                                                   # синке — сервер заменяет usage целиком
     if p.arts_dirty:
         body["arts"] = p.arts[-ARTS_MAX:]
     tmo = 60 if any(i.get("files") for i in items) else 15
@@ -5026,6 +5028,10 @@ LIMITS = os.path.join(HOME, "limits.json")
 LIMITS_KEEP = 8 * 86400        # окна сессии, молчащей дольше недели, не нужны
 LIMITS_MAX = 200               # сессий в limits.json
 LIMITS_TOUCH = 600             # те же цифры переписывать не чаще раза в 10 минут
+# 06.12.2026, iOS №75 (Ник: «И где лимиты?????»): сессии приложения Claude статус-строку не запускают, их окон в
+# limits.json нет никогда. Лимиты считаются на аккаунт, а не на сессию: такой сессии отдаём самые свежие окна
+# её же аккаунта (ключ «acct/org» пишет статус-строка), снятые соседними сессиями не раньше LIMITS_SHARE назад.
+LIMITS_SHARE = 2 * 3600
 CLAUDE_SETTINGS = os.path.expanduser(os.environ.get("MEMORYAI_CLAUDE_SETTINGS") or "~/.claude/settings.json")
 _RL_WIN = {"five_hour": ("5h", 300), "seven_day": ("7d", 10080)}
 _SID_RX = re.compile(r"[A-Za-z0-9_-]{8,80}")
@@ -5063,23 +5069,49 @@ def _live_limits(rl, now=None):
     return [w for w in rl or [] if isinstance(w, dict) and not (_num(w.get("reset")) and w["reset"] <= ms)]
 
 
-def _keep_limits(sid, rl):
+def _limits_acc():
+    """Ключ аккаунта Claude этого процесса («acct/org») для limits.json; "" — не знаем (вход ключом API).
+    Запуск с телефона — его аккаунт (и не показанный в «Чатах»), иначе как у хуков: env приложения или ~/.claude.json."""
+    try:
+        la = _launched_acc()
+        if la is not None:
+            return la[0]
+        a = claude_account()
+    except Exception as e:                      # noqa: BLE001 — статус-строка не должна падать
+        log(f"limits acc: {e}")
+        return ""
+    return a[0] if a else ""
+
+
+def _keep_limits(sid, rl, acc=""):
     a = read_json(LIMITS)
     by = a.get("s") if isinstance(a, dict) and isinstance(a.get("s"), dict) else {}
     now = int(time.time())
     old = by.get(sid) if isinstance(by.get(sid), dict) else {}
-    if old.get("rl") == rl and now - int(old.get("at") or 0) < LIMITS_TOUCH:
+    if old.get("rl") == rl and (old.get("acc") or "") == acc and now - int(old.get("at") or 0) < LIMITS_TOUCH:
         return
-    by[sid] = {"rl": rl, "at": now}
+    by[sid] = dict({"rl": rl, "at": now}, **({"acc": acc} if acc else {}))
     live = sorted(((k, v) for k, v in by.items() if isinstance(v, dict) and now - int(v.get("at") or 0) < LIMITS_KEEP),
                   key=lambda kv: -int(kv[1].get("at") or 0))[:LIMITS_MAX]
     write_json(LIMITS, {"s": dict(live)})
 
 
-def _session_limits(sid):
+def _session_limits(sid, acc=""):
+    """Окна для usage.rl: свои (статус-строка сессии) или, если у того же аккаунта есть свежее, — свежее.
+    Сессия без своих окон (приложение Claude) берёт свежие окна своего аккаунта; аккаунт не знаем — ничего:
+    у Мака бывает несколько аккаунтов, и чужие проценты хуже пустой кнопки."""
     a = read_json(LIMITS)
-    e = (a.get("s") or {}).get(str(sid)) if isinstance(a, dict) and isinstance(a.get("s"), dict) else None
-    return _live_limits(e.get("rl")) if isinstance(e, dict) else []
+    by = a.get("s") if isinstance(a, dict) and isinstance(a.get("s"), dict) else {}
+    now = time.time()
+    own = by.get(str(sid)) if isinstance(by.get(str(sid)), dict) else None
+    best = own if own and _live_limits(own.get("rl"), now) else None
+    if acc:
+        for v in by.values():
+            at = int(v.get("at") or 0) if isinstance(v, dict) else 0
+            if at and v.get("acc") == acc and now - at <= LIMITS_SHARE and _live_limits(v.get("rl"), now) \
+                    and (best is None or at > int(best.get("at") or 0)):
+                best = v
+    return _live_limits(best.get("rl"), now) if best else []
 
 
 def statusline_cmd():
@@ -5093,7 +5125,9 @@ def statusline_cmd():
     sid = str(inp.get("session_id") or "")
     if rl and _SID_RX.fullmatch(sid):
         try:
-            _keep_limits(sid, rl)
+            if not _HOOK_SID[0]:
+                _HOOK_SID[0] = sid              # launched/<sid>.json: сессия, запущенная с телефона
+            _keep_limits(sid, rl, _limits_acc())
         except OSError as e:
             log(f"statusline: {e}")
     line = " · ".join(f"{w['id'].replace('_', ' ')} {int(round(w['pct']))}%" for w in _live_limits(rl))
