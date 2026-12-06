@@ -111,7 +111,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.8.10"
+VERSION = "0.8.11"
 BASE = os.environ.get("MEMORYAI_BASE", "https://memory.memoryai.club/api:0Zk38beL").rstrip("/")
 HOME = os.path.expanduser(os.environ.get("MEMORYAI_HOME", "~/.memory-ai"))
 CONF = os.path.join(HOME, "claude-code.json")
@@ -2198,6 +2198,9 @@ def _sync_post(c, inp, p, items, backfill, act, state=None, deadline=None):
         if rl:
             body["usage"]["rl"] = rl               # лимиты подписки (0.8.9): кнопка в шапке сессии; на каждом
                                                    # синке — сервер заменяет usage целиком
+        tier = _acc_tier(acc)
+        if tier:
+            body["usage"]["tier"] = tier           # план подписки (0.8.11): лист лимитов «почта · Max 20x» (iOS №77)
     if p.arts_dirty:
         body["arts"] = p.arts[-ARTS_MAX:]
     tmo = 60 if any(i.get("files") for i in items) else 15
@@ -5112,6 +5115,25 @@ def _session_limits(sid, acc=""):
                     and (best is None or at > int(best.get("at") or 0)):
                 best = v
     return _live_limits(best.get("rl"), now) if best else []
+
+
+def _acc_tier(acc):
+    """План подписки аккаунта сессии («Max 20x») для листа лимитов (iOS №77): из accounts.json по почте —
+    его пишет лист аккаунтов (`claude auth status`); сам статус здесь не спрашиваем, синк не ждёт. Не знаем — ""."""
+    if not acc:
+        return ""
+    email = acc[1] if len(acc) > 1 else ""
+    if not email:
+        e = (read_json(CLAUDE_ACC) or {}).get(acc[0]) if acc[0] else None
+        email = str(e.get("email") or "") if isinstance(e, dict) else ""
+    low = email.strip().lower()
+    a = read_json(ACCOUNTS) if low else None
+    if not isinstance(a, dict):
+        return ""
+    for x in [a.get("main")] + list(a.get("extra") or []):
+        if isinstance(x, dict) and str(x.get("label") or "").strip().lower() == low and x.get("plan"):
+            return str(x["plan"])[:20]
+    return ""
 
 
 def statusline_cmd():
